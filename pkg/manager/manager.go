@@ -201,11 +201,14 @@ type Manager struct {
 
 	// Event handling
 	// Event handling / 事件处理
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	eventCh chan internalEvent
-	events  *EventEmitter // External event callbacks / 外部事件回调
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	eventCh       chan internalEvent
+	eventQueueMu  sync.Mutex
+	pendingEvents uint32        // Coalesced overflow bitmask drained by eventLoop / 事件队列满时合并挂起的事件位图
+	eventWakeCh   chan struct{} // Cap-1 wakeup channel for pendingEvents / 唤醒 eventLoop 消费合并事件的信号通道
+	events        *EventEmitter // External event callbacks / 外部事件回调
 
 	// Reconnection / 重连相关
 	retryCount         int
@@ -245,7 +248,6 @@ type Manager struct {
 	modemResetEnqueuedAt    time.Time
 	modemResetDedupWindow   time.Duration
 	modemResetQuietWindow   time.Duration
-	modemResetDeferred      bool
 	uimRecoveryMu           sync.Mutex
 	dmsRecoveryMu           sync.Mutex
 	nasRecoveryMu           sync.Mutex
@@ -545,6 +547,7 @@ func New(cfg Config, logger Logger) *Manager {
 		retryDelays:           append([]time.Duration(nil), cfg.RetryPolicy.ReconnectDelays...),
 		reinitDelays:          append([]time.Duration(nil), cfg.RetryPolicy.ReinitDelays...),
 		eventCh:               make(chan internalEvent, 16),
+		eventWakeCh:           make(chan struct{}, 1),
 		events:                NewEventEmitterWithQueueSize(cfg.EventPolicy.CallbackQueueSize),
 		scheduledTimers:       make(map[*time.Timer]struct{}),
 		modemResetDedupWindow: defaultModemResetDedupWindow,
@@ -561,9 +564,14 @@ func (m *Manager) Start() error {
 
 	if !m.cfg.NoDial {
 		m.mu.Lock()
-		m.desiredConnection = true
+		stopping := m.state == StateStopping
+		if !stopping {
+			m.desiredConnection = true
+		}
 		m.mu.Unlock()
-		m.eventCh <- eventStart
+		if !stopping {
+			m.enqueueEvent(eventStart)
+		}
 	} else {
 		m.log.Info("NoDial mode enabled, core started without initial connection")
 	}
@@ -615,7 +623,12 @@ func (m *Manager) StartCoreContext(ctx context.Context) error {
 	}
 
 	// Start event loop / 启动事件循环
-	m.ctx, m.cancel = context.WithCancel(context.Background())
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	m.mu.Lock()
+	m.ctx = loopCtx
+	m.cancel = loopCancel
+	m.mu.Unlock()
+	m.resetEventQueue()
 	m.stopScheduledTimers()
 	m.wg.Add(2)
 	go m.eventLoop()
@@ -659,7 +672,7 @@ func (m *Manager) Stop() error {
 	// default data call. cleanup() repeats the barrier before client teardown.
 	m.blockIMSProbes()
 
-	if !wasStopping && !wasInactive {
+	if !wasStopping && !wasInactive && m.eventCh != nil {
 		select {
 		case m.eventCh <- eventStop:
 		default:
@@ -670,6 +683,7 @@ func (m *Manager) Stop() error {
 	// Wait for loops to finish / 等待循环结束
 	m.wg.Wait()
 
+	m.resetEventQueue()
 	m.cleanup()
 	if m.events != nil {
 		m.events.Close()
@@ -1928,9 +1942,7 @@ func (m *Manager) scheduleTargetedCheck() {
 		m.targetedCheckScheduled = false
 		m.timerMu.Unlock()
 
-		select {
-		case m.eventCh <- eventCheckTargeted:
-		default:
+		if accepted, coalesced := m.enqueueEvent(eventCheckTargeted); !accepted || coalesced {
 			m.debouncedChecks.Add(1)
 		}
 	})
@@ -3315,22 +3327,197 @@ func runCleanupTasks(ctx context.Context, log Logger, tasks []cleanupTask) []cle
 // Event Loop / 事件循环
 // ============================================================================
 
+func internalEventBit(evt internalEvent) uint32 {
+	if evt < 0 || evt >= 32 {
+		return 0
+	}
+	return 1 << uint(evt)
+}
+
+// pendingEventPriority defines drain order when multiple coalesced overflow
+// events are pending simultaneously. Shutdown, recovery, and reconnect triggers
+// take precedence over periodic checks and indication debouncing.
+var pendingEventPriority = [...]internalEvent{
+	eventStop,
+	eventModemReset,
+	eventStart,
+	eventCheckFull,
+	eventCheckTargeted,
+	eventPacketStatusChanged,
+	eventServingSystemChanged,
+}
+
+func (m *Manager) lifecycleContext() context.Context {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	ctx := m.ctx
+	m.mu.RUnlock()
+	return ctx
+}
+
+func (m *Manager) lifecycleStopping() bool {
+	if m == nil {
+		return true
+	}
+	m.mu.RLock()
+	ctx := m.ctx
+	stopping := m.state == StateStopping
+	m.mu.RUnlock()
+	return stopping || (ctx != nil && ctx.Err() != nil)
+}
+
+func (m *Manager) ensureEventWakeChLocked() chan struct{} {
+	if m.eventWakeCh == nil {
+		m.eventWakeCh = make(chan struct{}, 1)
+	}
+	return m.eventWakeCh
+}
+
+func (m *Manager) resetEventQueue() {
+	if m == nil {
+		return
+	}
+	m.eventQueueMu.Lock()
+	m.pendingEvents = 0
+	if m.eventWakeCh != nil {
+		select {
+		case <-m.eventWakeCh:
+		default:
+		}
+	}
+	m.eventQueueMu.Unlock()
+
+	if m.eventCh != nil {
+		for {
+			select {
+			case <-m.eventCh:
+			default:
+				return
+			}
+		}
+	}
+}
+
+// enqueueEvent enqueues evt for eventLoop without ever blocking on a full
+// m.eventCh or hanging during shutdown.
+//
+// When m.eventCh has capacity, evt is sent directly. When m.eventCh is full
+// (or nil), evt is coalesced into m.pendingEvents and wakes eventLoop via
+// eventWakeCh so critical state-transition signals such as eventStart and
+// eventModemReset are never lost even when the channel is saturated or when
+// enqueued synchronously from inside eventLoop.
+func (m *Manager) enqueueEvent(evt internalEvent) (accepted bool, coalescedDuplicate bool) {
+	if m.lifecycleStopping() {
+		return false, false
+	}
+
+	if m.eventCh != nil {
+		select {
+		case m.eventCh <- evt:
+			return true, false
+		default:
+		}
+	}
+
+	bit := internalEventBit(evt)
+	if bit == 0 {
+		return false, false
+	}
+
+	m.eventQueueMu.Lock()
+	alreadyPending := (m.pendingEvents & bit) != 0
+	m.pendingEvents |= bit
+	wakeCh := m.ensureEventWakeChLocked()
+	m.eventQueueMu.Unlock()
+
+	select {
+	case wakeCh <- struct{}{}:
+	default:
+	}
+	return true, alreadyPending
+}
+
+func (m *Manager) dequeuePendingEvent() (internalEvent, bool) {
+	m.eventQueueMu.Lock()
+	defer m.eventQueueMu.Unlock()
+
+	if m.pendingEvents == 0 {
+		return 0, false
+	}
+	for _, evt := range pendingEventPriority {
+		bit := internalEventBit(evt)
+		if (m.pendingEvents & bit) != 0 {
+			m.pendingEvents &^= bit
+			return evt, true
+		}
+	}
+	m.pendingEvents = 0
+	return 0, false
+}
+
 func (m *Manager) eventLoop() {
 	defer m.wg.Done()
+
+	ctx := m.lifecycleContext()
+	m.eventQueueMu.Lock()
+	wakeCh := m.ensureEventWakeChLocked()
+	m.eventQueueMu.Unlock()
+
+	var doneCh <-chan struct{}
+	if ctx != nil {
+		doneCh = ctx.Done()
+	}
 
 	checkTimer := time.NewTimer(jitteredFullCheckInterval(m.cfg.HealthPolicy.FullCheckInterval))
 	defer checkTimer.Stop()
 
 	for {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+
+		// Drain coalesced overflow events first (preserving priority for
+		// reconnect/recovery triggers), while also draining at most one ready
+		// buffered event from m.eventCh per overflow iteration so sustained
+		// indication bursts cannot starve m.eventCh.
+		if evt, ok := m.dequeuePendingEvent(); ok {
+			m.handleEvent(evt)
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-doneCh:
+				return
+			case chEvt := <-m.eventCh:
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				m.handleEvent(chEvt)
+			default:
+			}
+			continue
+		}
+
 		select {
-		case <-m.ctx.Done():
+		case <-doneCh:
 			return
 
 		case evt := <-m.eventCh:
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
 			m.handleEvent(evt)
 
+		case <-wakeCh:
+			// Coalesced pending event(s) will be drained at the top of the loop.
+
 		case <-checkTimer.C:
-			m.eventCh <- eventCheckFull
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			m.doStatusCheck(true)
 			checkTimer.Reset(jitteredFullCheckInterval(m.cfg.HealthPolicy.FullCheckInterval))
 		}
 	}
@@ -3574,7 +3761,7 @@ func (m *Manager) doRecoverFromModemReset() bool {
 	m.setState(StateDisconnected)
 	if desiredConnection && m.cfg.AutoReconnect {
 		m.scheduleAfter(2*time.Second, func() {
-			m.eventCh <- eventStart
+			m.enqueueEvent(eventStart)
 		})
 	} else {
 		m.log.Info("QMI core recovered without reconnecting data plane")
@@ -4294,13 +4481,14 @@ func (m *Manager) doStatusCheck(full bool) {
 	}
 	currentState := m.state
 	desiredConnection := m.desiredConnection
+	client := m.client
 	m.mu.RUnlock()
 
 	if currentState == StateStopping || currentState == StateDisconnected {
 		return
 	}
 
-	if m.client == nil {
+	if client == nil {
 		return
 	}
 
@@ -4357,12 +4545,9 @@ func (m *Manager) doStatusCheck(full bool) {
 				if err := m.verifyIPConsistency(); err != nil {
 					m.log.WithError(err).Warn("IP consistency check failed - triggering redial")
 					m.doDisconnect()
-					m.mu.RLock()
-					isStopping := m.state == StateStopping
-					m.mu.RUnlock()
-					if m.cfg.AutoReconnect && desiredConnection && !isStopping {
+					if m.cfg.AutoReconnect && desiredConnection && !m.lifecycleStopping() {
 						m.emitEvent(Event{Type: EventReconnecting, State: StateDisconnected, Error: err})
-						m.eventCh <- eventStart
+						m.enqueueEvent(eventStart)
 					}
 				} else {
 					m.mu.Lock()
@@ -4381,12 +4566,9 @@ func (m *Manager) doStatusCheck(full bool) {
 			m.emitEvent(Event{Type: EventDisconnected, State: StateDisconnected})
 
 			// Trigger reconnect
-			m.mu.RLock()
-			isStopping := m.state == StateStopping
-			m.mu.RUnlock()
-			if m.cfg.AutoReconnect && desiredConnection && !isStopping {
+			if m.cfg.AutoReconnect && desiredConnection && !m.lifecycleStopping() {
 				m.emitEvent(Event{Type: EventReconnecting, State: StateDisconnected})
-				m.eventCh <- eventStart
+				m.enqueueEvent(eventStart)
 			}
 		}
 	}
@@ -4444,7 +4626,7 @@ func (m *Manager) handleDialFailure(err error) {
 	m.reconnectScheduled.Add(1)
 
 	m.scheduleAfter(delay, func() {
-		m.eventCh <- eventStart
+		m.enqueueEvent(eventStart)
 	})
 }
 
@@ -4462,8 +4644,17 @@ func (m *Manager) getRetryDelay() time.Duration {
 func (m *Manager) indicationHandler() {
 	defer m.wg.Done()
 
+	ctx := m.lifecycleContext()
+	waitCtx := ctx
+	var doneCh <-chan struct{}
+	if ctx != nil {
+		doneCh = ctx.Done()
+	} else {
+		waitCtx = context.Background()
+	}
+
 	for {
-		if m.ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
 			return
 		}
 
@@ -4472,7 +4663,9 @@ func (m *Manager) indicationHandler() {
 		m.mu.RUnlock()
 
 		if client == nil {
-			time.Sleep(200 * time.Millisecond)
+			if err := sleepWithContext(waitCtx, 200*time.Millisecond); err != nil {
+				return
+			}
 			continue
 		}
 
@@ -4480,12 +4673,17 @@ func (m *Manager) indicationHandler() {
 	readEvents:
 		for {
 			select {
-			case <-m.ctx.Done():
+			case <-doneCh:
 				return
 			case evt, ok := <-eventsCh:
 				if !ok {
-					time.Sleep(200 * time.Millisecond)
+					if err := sleepWithContext(waitCtx, 200*time.Millisecond); err != nil {
+						return
+					}
 					break readEvents
+				}
+				if ctx != nil && ctx.Err() != nil {
+					return
 				}
 				m.handleIndication(evt)
 			}
@@ -4510,7 +4708,7 @@ func (m *Manager) handleIndication(evt qmi.Event) {
 			}
 		}
 		m.emitEvent(event)
-		m.eventCh <- eventPacketStatusChanged
+		m.enqueueEvent(eventPacketStatusChanged)
 
 	case qmi.EventServingSystemChanged:
 		event := m.qmiIndicationEvent(EventServingSystemChanged, evt)
@@ -4611,7 +4809,7 @@ func (m *Manager) handleIndication(evt qmi.Event) {
 			m.maybeSchedulePostRegRefresh(previousServing, event.ServingSystem, "serving_indication")
 		}
 		m.emitEvent(event)
-		m.eventCh <- eventServingSystemChanged
+		m.enqueueEvent(eventServingSystemChanged)
 
 	case qmi.EventNASOperatorNameChanged:
 		event := m.qmiIndicationEvent(EventNASOperatorNameChanged, evt)

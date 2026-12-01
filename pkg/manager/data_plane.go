@@ -147,7 +147,7 @@ func (m *Manager) redialIfDataPlaneGenerationChanged(snapshot DataPlaneSnapshot)
 	}
 	m.log.Warnf("默认数据面拓扑已变化(generation %d -> %d)，重新拨号以对齐新拓扑", oldGeneration, snapshot.Generation)
 	m.doDisconnect()
-	m.eventCh <- eventStart
+	m.enqueueEvent(eventStart)
 }
 
 func (m *Manager) convergeDataPlaneLocked(ctx context.Context, spec DataPlaneSpec) (DataPlaneSnapshot, error) {
